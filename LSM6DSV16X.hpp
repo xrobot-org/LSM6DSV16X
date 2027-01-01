@@ -9,6 +9,7 @@ depends: []
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -18,11 +19,12 @@ depends: []
 #include "Eigen/Core"
 #include "database.hpp"
 #include "gpio.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
-#include "semaphore.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
+#include "timebase.hpp"
 #include "transform.hpp"
 
 /**
@@ -188,17 +190,15 @@ class LSM6DSV16X
             LibXR::Topic::CreateTopic<decltype(gyro_data_)>(param.gyro_topic_name)),
         topic_accl_(
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
-        cs_(std::addressof(cs)),
-        spi_(std::addressof(spi)),
-        op_spi_(sem_spi_),
+        spi_dev_(spi.RegisterDevice(&cs, false)),
+        sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
+                                 std::chrono::milliseconds{kSpiTimeoutMs})),
         cmd_file_(LibXR::RamFS::CreateFile("lsm6dsv16x", CommandFunc, this)),
         gyro_bias_key_(database, "lsm6dsv16x_gyro_bias", BiasVector(0.0f, 0.0f, 0.0f))
   {
     ramfs.Add(cmd_file_);
 
-    cs_->SetConfig({.direction = LibXR::GPIO::Direction::OUTPUT_PUSH_PULL,
-                    .pull = LibXR::GPIO::Pull::UP});
-    cs_->Write(true);
+    cs.Write(true);
 
     while (!Init())
     {
@@ -255,11 +255,13 @@ class LSM6DSV16X
       LibXR::Thread::Sleep(1);
     }
 
-    if (ReadSingle(REG_WHO_AM_I) != WHO_AM_I_VALUE)
+    const uint8_t whoami = ReadSingle(REG_WHO_AM_I);
+    if (whoami != WHO_AM_I_VALUE)
     {
       XR_LOG_WARN("LSM6DSV16X: WHO_AM_I lost after reset");
       return false;
     }
+    whoami_ = whoami;
 
     if (!ConfigureAndVerify())
     {
@@ -361,16 +363,20 @@ class LSM6DSV16X
   }
 
   /**
-   * @brief 通过 SPI MemRead 读取单个 LSM6DSV16X 寄存器。
-   *        Read one LSM6DSV16X register through SPI MemRead.
+   * @brief 通过单帧 SPI 全双工传输读取单个 LSM6DSV16X 寄存器。
+   *        Read one LSM6DSV16X register in a single full-duplex SPI frame.
    */
-  uint8_t ReadSingle(uint8_t reg)
+  uint8_t ReadSingle(uint8_t reg, bool* ok = nullptr)
   {
-    uint8_t data = 0;
-    cs_->Write(false);
-    spi_->MemRead(reg, LibXR::RawData(&data, 1), op_spi_);
-    cs_->Write(true);
-    return data;
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80U), 0x00U};
+    uint8_t rx[2] = {};
+    const auto ans =
+        sync_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+    if (ok != nullptr)
+    {
+      *ok = (ans == LibXR::ErrorCode::OK);
+    }
+    return (ans == LibXR::ErrorCode::OK) ? rx[1] : 0U;
   }
 
   /**
@@ -383,26 +389,35 @@ class LSM6DSV16X
    *             Receive buffer.
    * @param len 读取的字节数。
    *            Number of bytes to read.
-   * @return SPI MemRead 的返回值，成功为 ErrorCode::OK。
-   *         Result of the SPI MemRead; ErrorCode::OK on success.
+   * @return SPI 传输的返回值，成功为 ErrorCode::OK。
+   *         Result of the SPI transfer; ErrorCode::OK on success.
    */
   LibXR::ErrorCode ReadBurst(uint8_t reg, uint8_t* data, size_t len)
   {
-    cs_->Write(false);
-    const auto ans = spi_->MemRead(reg, LibXR::RawData(data, len), op_spi_);
-    cs_->Write(true);
+    if (len + 1U > sizeof(tx_buf_))
+    {
+      return LibXR::ErrorCode::SIZE_ERR;
+    }
+    std::memset(tx_buf_, 0, len + 1U);
+    tx_buf_[0] = static_cast<uint8_t>(reg | 0x80U);
+    const auto ans = sync_rw_(LibXR::RawData(rx_buf_, len + 1U),
+                              LibXR::ConstRawData(tx_buf_, len + 1U));
+    if (ans == LibXR::ErrorCode::OK && len > 0U && data != nullptr)
+    {
+      std::memcpy(data, rx_buf_ + 1U, len);
+    }
     return ans;
   }
 
   /**
-   * @brief 通过 SPI MemWrite 写入单个 LSM6DSV16X 寄存器。
-   *        Write one LSM6DSV16X register through SPI MemWrite.
+   * @brief 通过 SPI 写入单个 LSM6DSV16X 寄存器。
+   *        Write one LSM6DSV16X register through SPI.
    */
-  void WriteSingle(uint8_t reg, uint8_t data)
+  bool WriteSingle(uint8_t reg, uint8_t data)
   {
-    cs_->Write(false);
-    spi_->MemWrite(reg, LibXR::ConstRawData(&data, 1), op_spi_);
-    cs_->Write(true);
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7FU), data};
+    return sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx))) ==
+           LibXR::ErrorCode::OK;
   }
 
   /**
@@ -535,7 +550,7 @@ class LSM6DSV16X
 
     if (argc == 2 && std::strcmp(argv[1], "whoami") == 0)
     {
-      LibXR::STDIO::Printf<"WHO_AM_I: 0x%02X\r\n">(self->ReadSingle(REG_WHO_AM_I));
+      LibXR::STDIO::Printf<"WHO_AM_I: 0x%02X\r\n">(self->whoami_);
       return 0;
     }
 
@@ -631,11 +646,12 @@ class LSM6DSV16X
   LibXR::Topic topic_gyro_;
   LibXR::Topic topic_accl_;
 
-  LibXR::GPIO* cs_ = nullptr;
-  LibXR::SPI* spi_ = nullptr;
-
-  LibXR::Semaphore sem_spi_;
-  LibXR::SPI::OperationRW op_spi_;
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  uint8_t whoami_ = 0U;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
+  uint8_t tx_buf_[BURST_SIZE + 1U] = {};
+  uint8_t rx_buf_[BURST_SIZE + 1U] = {};
 
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<BiasVector> gyro_bias_key_;
