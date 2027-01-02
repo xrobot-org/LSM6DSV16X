@@ -9,6 +9,7 @@ depends: []
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +22,7 @@ depends: []
 #include "gpio.hpp"
 #include "logger.hpp"
 #include "message.hpp"
+#include "mutex.hpp"
 #include "ramfs.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
@@ -192,12 +194,10 @@ class LSM6DSV16X
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
         spi_dev_(spi.RegisterDevice(&cs, false)),
         sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
-                                 std::chrono::milliseconds{kSpiTimeoutMs})),
+                                 std::chrono::milliseconds{SPI_TIMEOUT_MS})),
         cmd_file_(LibXR::RamFS::CreateFile("lsm6dsv16x", CommandFunc, this)),
         gyro_bias_key_(database, "lsm6dsv16x_gyro_bias", BiasVector(0.0f, 0.0f, 0.0f))
   {
-    ramfs.Add(cmd_file_);
-
     cs.Write(true);
 
     while (!Init())
@@ -207,6 +207,8 @@ class LSM6DSV16X
     }
 
     XR_LOG_PASS("LSM6DSV16X: Init succeeded.");
+
+    ramfs.Add(cmd_file_);
 
     thread_.Create(this, ThreadFunc, "lsm6dsv16x_thread", param.task_stack_depth,
                    LibXR::Thread::Priority::REALTIME);
@@ -239,24 +241,39 @@ class LSM6DSV16X
   {
     LibXR::Thread::Sleep(10);
 
-    if (ReadSingle(REG_WHO_AM_I) != WHO_AM_I_VALUE)
+    bool ok = false;
+    if (ReadSingle(REG_WHO_AM_I, &ok) != WHO_AM_I_VALUE || !ok)
     {
       XR_LOG_WARN("LSM6DSV16X: bad WHO_AM_I");
       return false;
     }
 
-    WriteSingle(REG_CTRL3, CTRL3_SW_RESET);
+    if (!WriteSingle(REG_CTRL3, CTRL3_SW_RESET))
+    {
+      XR_LOG_WARN("LSM6DSV16X: SW reset write failed");
+      return false;
+    }
+    bool reset_done = false;
     for (uint8_t retry = 0; retry < 20; retry++)
     {
-      if ((ReadSingle(REG_CTRL3) & CTRL3_SW_RESET) == 0)
+      ok = false;
+      const uint8_t ctrl3 = ReadSingle(REG_CTRL3, &ok);
+      if (ok && (ctrl3 & CTRL3_SW_RESET) == 0)
       {
+        reset_done = true;
         break;
       }
       LibXR::Thread::Sleep(1);
     }
+    if (!reset_done)
+    {
+      XR_LOG_WARN("LSM6DSV16X: SW reset timeout");
+      return false;
+    }
 
-    const uint8_t whoami = ReadSingle(REG_WHO_AM_I);
-    if (whoami != WHO_AM_I_VALUE)
+    ok = false;
+    const uint8_t whoami = ReadSingle(REG_WHO_AM_I, &ok);
+    if (!ok || whoami != WHO_AM_I_VALUE)
     {
       XR_LOG_WARN("LSM6DSV16X: WHO_AM_I lost after reset");
       return false;
@@ -287,33 +304,40 @@ class LSM6DSV16X
     const uint8_t ctrl1 = static_cast<uint8_t>(accel_datarate_) & 0x0F;
     const uint8_t ctrl2 = static_cast<uint8_t>(gyro_datarate_) & 0x0F;
 
-    WriteSingle(REG_CTRL3, ctrl3);
-    WriteSingle(REG_CTRL6, ctrl6);
-    WriteSingle(REG_CTRL8, ctrl8);
-    WriteSingle(REG_CTRL1, ctrl1);
-    WriteSingle(REG_CTRL2, ctrl2);
+    if (!WriteSingle(REG_CTRL3, ctrl3) || !WriteSingle(REG_CTRL6, ctrl6) ||
+        !WriteSingle(REG_CTRL8, ctrl8) || !WriteSingle(REG_CTRL1, ctrl1) ||
+        !WriteSingle(REG_CTRL2, ctrl2))
+    {
+      XR_LOG_WARN("LSM6DSV16X: CTRL write failed");
+      return false;
+    }
 
-    if ((ReadSingle(REG_CTRL3) & ctrl3) != ctrl3)
+    bool ok = false;
+    if ((ReadSingle(REG_CTRL3, &ok) & ctrl3) != ctrl3 || !ok)
     {
       XR_LOG_WARN("LSM6DSV16X: CTRL3 verify failed");
       return false;
     }
-    if ((ReadSingle(REG_CTRL6) & 0x0F) != ctrl6)
+    ok = false;
+    if ((ReadSingle(REG_CTRL6, &ok) & 0x0F) != ctrl6 || !ok)
     {
       XR_LOG_WARN("LSM6DSV16X: CTRL6 verify failed");
       return false;
     }
-    if ((ReadSingle(REG_CTRL8) & 0x03) != ctrl8)
+    ok = false;
+    if ((ReadSingle(REG_CTRL8, &ok) & 0x03) != ctrl8 || !ok)
     {
       XR_LOG_WARN("LSM6DSV16X: CTRL8 verify failed");
       return false;
     }
-    if ((ReadSingle(REG_CTRL1) & 0x0F) != ctrl1)
+    ok = false;
+    if ((ReadSingle(REG_CTRL1, &ok) & 0x0F) != ctrl1 || !ok)
     {
       XR_LOG_WARN("LSM6DSV16X: CTRL1 verify failed");
       return false;
     }
-    if ((ReadSingle(REG_CTRL2) & 0x0F) != ctrl2)
+    ok = false;
+    if ((ReadSingle(REG_CTRL2, &ok) & 0x0F) != ctrl2 || !ok)
     {
       XR_LOG_WARN("LSM6DSV16X: CTRL2 verify failed");
       return false;
@@ -448,24 +472,25 @@ class LSM6DSV16X
                   static_cast<float>(ay) * accl_lsb,
                   static_cast<float>(az) * accl_lsb);
 
-    gyro.x() -= gyro_bias_key_.data_.x();
-    gyro.y() -= gyro_bias_key_.data_.y();
-    gyro.z() -= gyro_bias_key_.data_.z();
+    gyro -= gyro_bias_key_.data_;
 
     gyro_data_ = rotation_ * gyro;
     accl_data_ = rotation_ * accl;
     temperature_ = 25.0f + static_cast<float>(temp_raw) / 256.0f;
 
-    if (in_cali_)
+    if (in_cali_.load(std::memory_order_acquire) != 0U)
     {
-      gyro_cali_[0] += gx;
-      gyro_cali_[1] += gy;
-      gyro_cali_[2] += gz;
-      cali_counter_++;
+      LibXR::Mutex::LockGuard guard(cali_mutex_);
+      if (in_cali_.load(std::memory_order_relaxed) != 0U)
+      {
+        gyro_cali_[0] += gx;
+        gyro_cali_[1] += gy;
+        gyro_cali_[2] += gz;
+        cali_counter_++;
+      }
     }
 
     const auto now = LibXR::Timebase::GetMicroseconds();
-    dt_ = now - last_sample_ts_;
     last_sample_ts_ = now;
   }
 
@@ -536,6 +561,14 @@ class LSM6DSV16X
    * @brief RamFS 命令入口：whoami、show、list_offset 和 cali。
    *        RamFS command entry: whoami, show, list_offset, and cali.
    */
+  static float CaliMean(int64_t sum, uint32_t cnt)
+  {
+    const int64_t denom = static_cast<int64_t>(cnt);
+    const int64_t q = sum / denom;
+    const int64_t r = sum % denom;
+    return static_cast<float>(q) + static_cast<float>(r) / static_cast<float>(cnt);
+  }
+
   static int CommandFunc(LSM6DSV16X* self, int argc, char** argv)
   {
     if (argc == 1)
@@ -565,10 +598,12 @@ class LSM6DSV16X
 
     if (argc == 2 && std::strcmp(argv[1], "cali") == 0)
     {
-      self->gyro_bias_key_.data_.setZero();
-      self->gyro_cali_ = CaliVector{0, 0, 0};
-      self->cali_counter_ = 0;
-      self->in_cali_ = true;
+      {
+        LibXR::Mutex::LockGuard guard(self->cali_mutex_);
+        self->gyro_cali_ = CaliVector{0, 0, 0};
+        self->cali_counter_ = 0;
+        self->in_cali_.store(1U, std::memory_order_release);
+      }
 
       LibXR::STDIO::Printf<"Starting LSM6DSV16X gyroscope calibration. Keep still.\r\n">();
       LibXR::Thread::Sleep(3000);
@@ -579,29 +614,29 @@ class LSM6DSV16X
       }
       LibXR::STDIO::Printf<"\r\nProgress: Done\r\n">();
 
-      self->in_cali_ = false;
-      if (self->cali_counter_ == 0)
+      CaliVector cali_sum;
+      uint32_t cali_cnt = 0;
+      {
+        LibXR::Mutex::LockGuard guard(self->cali_mutex_);
+        self->in_cali_.store(0U, std::memory_order_release);
+        cali_sum = self->gyro_cali_;
+        cali_cnt = self->cali_counter_;
+      }
+      if (cali_cnt == 0)
       {
         LibXR::STDIO::Printf<"LSM6DSV16X calibration failed: no samples.\r\n">();
         return -1;
       }
 
       const float scale = self->GetGyroLSB() * DEG2RAD;
-      self->gyro_bias_key_.data_.x() =
-          static_cast<float>(self->gyro_cali_[0]) /
-          static_cast<float>(self->cali_counter_) * scale;
-      self->gyro_bias_key_.data_.y() =
-          static_cast<float>(self->gyro_cali_[1]) /
-          static_cast<float>(self->cali_counter_) * scale;
-      self->gyro_bias_key_.data_.z() =
-          static_cast<float>(self->gyro_cali_[2]) /
-          static_cast<float>(self->cali_counter_) * scale;
-      self->gyro_bias_key_.Set(self->gyro_bias_key_.data_);
+      const BiasVector new_bias(CaliMean(cali_sum[0], cali_cnt) * scale,
+                                CaliMean(cali_sum[1], cali_cnt) * scale,
+                                CaliMean(cali_sum[2], cali_cnt) * scale);
+      self->gyro_bias_key_.Set(new_bias);
 
       LibXR::STDIO::Printf<"bias_mrad_s saved: %d %d %d\r\n">(
-          ScaleToInt(self->gyro_bias_key_.data_.x(), 1000.0f),
-          ScaleToInt(self->gyro_bias_key_.data_.y(), 1000.0f),
-          ScaleToInt(self->gyro_bias_key_.data_.z(), 1000.0f));
+          ScaleToInt(new_bias.x(), 1000.0f), ScaleToInt(new_bias.y(), 1000.0f),
+          ScaleToInt(new_bias.z(), 1000.0f));
       return 0;
     }
 
@@ -646,7 +681,7 @@ class LSM6DSV16X
   LibXR::Topic topic_gyro_;
   LibXR::Topic topic_accl_;
 
-  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  static constexpr uint32_t SPI_TIMEOUT_MS = 20U;
   uint8_t whoami_ = 0U;
   LibXR::SPIDevice spi_dev_;
   LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
@@ -656,12 +691,12 @@ class LSM6DSV16X
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<BiasVector> gyro_bias_key_;
 
-  bool in_cali_ = false;
+  std::atomic<uint32_t> in_cali_{0U};
   uint32_t cali_counter_ = 0;
   CaliVector gyro_cali_{0, 0, 0};
+  LibXR::Mutex cali_mutex_;
 
   LibXR::MicrosecondTimestamp last_sample_ts_ = 0;
-  LibXR::MicrosecondTimestamp::Duration dt_ = 0;
 
   LibXR::Thread thread_;
 };
