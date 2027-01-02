@@ -9,24 +9,23 @@ depends: []
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 
+#include "Eigen/Core"
 #include "database.hpp"
 #include "gpio.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "ramfs.hpp"
-#include "semaphore.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
-
-#ifndef LIBXR_NO_EIGEN
-#include "Eigen/Core"
+#include "timebase.hpp"
 #include "transform.hpp"
-#endif
 
 /**
  * @brief ST LSM6DSV16X 6 轴 IMU 驱动模块。
@@ -42,74 +41,6 @@ depends: []
 class LSM6DSV16X
 {
  public:
-#ifdef LIBXR_NO_EIGEN
-  /**
-   * @brief LibXR 关闭 Eigen 时使用的轻量三维向量。
-   *        Minimal 3D vector used when LibXR is built without Eigen.
-   */
-  struct Vector3f
-  {
-    float data[3] {};
-
-    Vector3f() = default;
-    Vector3f(float x, float y, float z) : data{x, y, z} {}
-
-    float& x() { return data[0]; }
-    float& y() { return data[1]; }
-    float& z() { return data[2]; }
-    const float& x() const { return data[0]; }
-    const float& y() const { return data[1]; }
-    const float& z() const { return data[2]; }
-
-    void setZero()
-    {
-      data[0] = 0.0f;
-      data[1] = 0.0f;
-      data[2] = 0.0f;
-    }
-  };
-
-  /**
-   * @brief 无 Eigen 时用于向量旋转的轻量四元数。
-   *        Minimal quaternion for vector rotation when Eigen is unavailable.
-   */
-  struct Quaternionf
-  {
-    float w = 1.0f;
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-
-    Quaternionf() = default;
-    Quaternionf(float w_in, float x_in, float y_in, float z_in)
-        : w(w_in), x(x_in), y(y_in), z(z_in)
-    {
-    }
-
-    Vector3f operator*(const Vector3f& v) const
-    {
-      const float tx = 2.0f * (y * v.z() - z * v.y());
-      const float ty = 2.0f * (z * v.x() - x * v.z());
-      const float tz = 2.0f * (x * v.y() - y * v.x());
-
-      return Vector3f(v.x() + w * tx + (y * tz - z * ty),
-                      v.y() + w * ty + (z * tx - x * tz),
-                      v.z() + w * tz + (x * ty - y * tx));
-    }
-  };
-
-  /// 模块使用的姿态旋转四元数类型
-  /// Rotation quaternion type used by the Module
-  using Rotation = Quaternionf;
-
-  /// 存入 Database 的陀螺仪零偏向量，单位 rad/s
-  /// Gyroscope zero-offset vector stored in the Database, in rad/s
-  using BiasVector = Vector3f;
-
-  /// 校准时累加陀螺仪原始值的类型
-  /// Type that accumulates the raw gyroscope values during calibration
-  using CaliVector = std::array<int64_t, 3>;
-#else
   /// 传感器采样使用的三维向量类型
   /// 3D vector type used for sensor samples
   using Vector3f = Eigen::Matrix<float, 3, 1>;
@@ -125,7 +56,6 @@ class LSM6DSV16X
   /// 校准时累加陀螺仪原始值的类型
   /// Type that accumulates the raw gyroscope values during calibration
   using CaliVector = Eigen::Matrix<int64_t, 3, 1>;
-#endif
 
   /// @name 寄存器地址 Register addresses
   /// @{
@@ -260,17 +190,15 @@ class LSM6DSV16X
             LibXR::Topic::CreateTopic<decltype(gyro_data_)>(param.gyro_topic_name)),
         topic_accl_(
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
-        cs_(std::addressof(cs)),
-        spi_(std::addressof(spi)),
-        op_spi_(sem_spi_),
+        spi_dev_(spi.RegisterDevice(&cs, false)),
+        sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
+                                 std::chrono::milliseconds{kSpiTimeoutMs})),
         cmd_file_(LibXR::RamFS::CreateFile("lsm6dsv16x", CommandFunc, this)),
         gyro_bias_key_(database, "lsm6dsv16x_gyro_bias", BiasVector(0.0f, 0.0f, 0.0f))
   {
     ramfs.Add(cmd_file_);
 
-    cs_->SetConfig({.direction = LibXR::GPIO::Direction::OUTPUT_PUSH_PULL,
-                    .pull = LibXR::GPIO::Pull::UP});
-    cs_->Write(true);
+    cs.Write(true);
 
     while (!Init())
     {
@@ -327,11 +255,13 @@ class LSM6DSV16X
       LibXR::Thread::Sleep(1);
     }
 
-    if (ReadSingle(REG_WHO_AM_I) != WHO_AM_I_VALUE)
+    const uint8_t whoami = ReadSingle(REG_WHO_AM_I);
+    if (whoami != WHO_AM_I_VALUE)
     {
       XR_LOG_WARN("LSM6DSV16X: WHO_AM_I lost after reset");
       return false;
     }
+    whoami_ = whoami;
 
     if (!ConfigureAndVerify())
     {
@@ -433,16 +363,20 @@ class LSM6DSV16X
   }
 
   /**
-   * @brief 通过 SPI MemRead 读取单个 LSM6DSV16X 寄存器。
-   *        Read one LSM6DSV16X register through SPI MemRead.
+   * @brief 通过单帧 SPI 全双工传输读取单个 LSM6DSV16X 寄存器。
+   *        Read one LSM6DSV16X register in a single full-duplex SPI frame.
    */
-  uint8_t ReadSingle(uint8_t reg)
+  uint8_t ReadSingle(uint8_t reg, bool* ok = nullptr)
   {
-    uint8_t data = 0;
-    cs_->Write(false);
-    spi_->MemRead(reg, LibXR::RawData(&data, 1), op_spi_);
-    cs_->Write(true);
-    return data;
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg | 0x80U), 0x00U};
+    uint8_t rx[2] = {};
+    const auto ans =
+        sync_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+    if (ok != nullptr)
+    {
+      *ok = (ans == LibXR::ErrorCode::OK);
+    }
+    return (ans == LibXR::ErrorCode::OK) ? rx[1] : 0U;
   }
 
   /**
@@ -455,26 +389,35 @@ class LSM6DSV16X
    *             Receive buffer.
    * @param len 读取的字节数。
    *            Number of bytes to read.
-   * @return SPI MemRead 的返回值，成功为 ErrorCode::OK。
-   *         Result of the SPI MemRead; ErrorCode::OK on success.
+   * @return SPI 传输的返回值，成功为 ErrorCode::OK。
+   *         Result of the SPI transfer; ErrorCode::OK on success.
    */
   LibXR::ErrorCode ReadBurst(uint8_t reg, uint8_t* data, size_t len)
   {
-    cs_->Write(false);
-    const auto ans = spi_->MemRead(reg, LibXR::RawData(data, len), op_spi_);
-    cs_->Write(true);
+    if (len + 1U > sizeof(tx_buf_))
+    {
+      return LibXR::ErrorCode::SIZE_ERR;
+    }
+    std::memset(tx_buf_, 0, len + 1U);
+    tx_buf_[0] = static_cast<uint8_t>(reg | 0x80U);
+    const auto ans = sync_rw_(LibXR::RawData(rx_buf_, len + 1U),
+                              LibXR::ConstRawData(tx_buf_, len + 1U));
+    if (ans == LibXR::ErrorCode::OK && len > 0U && data != nullptr)
+    {
+      std::memcpy(data, rx_buf_ + 1U, len);
+    }
     return ans;
   }
 
   /**
-   * @brief 通过 SPI MemWrite 写入单个 LSM6DSV16X 寄存器。
-   *        Write one LSM6DSV16X register through SPI MemWrite.
+   * @brief 通过 SPI 写入单个 LSM6DSV16X 寄存器。
+   *        Write one LSM6DSV16X register through SPI.
    */
-  void WriteSingle(uint8_t reg, uint8_t data)
+  bool WriteSingle(uint8_t reg, uint8_t data)
   {
-    cs_->Write(false);
-    spi_->MemWrite(reg, LibXR::ConstRawData(&data, 1), op_spi_);
-    cs_->Write(true);
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7FU), data};
+    return sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx))) ==
+           LibXR::ErrorCode::OK;
   }
 
   /**
@@ -607,7 +550,7 @@ class LSM6DSV16X
 
     if (argc == 2 && std::strcmp(argv[1], "whoami") == 0)
     {
-      LibXR::STDIO::Printf<"WHO_AM_I: 0x%02X\r\n">(self->ReadSingle(REG_WHO_AM_I));
+      LibXR::STDIO::Printf<"WHO_AM_I: 0x%02X\r\n">(self->whoami_);
       return 0;
     }
 
@@ -703,11 +646,12 @@ class LSM6DSV16X
   LibXR::Topic topic_gyro_;
   LibXR::Topic topic_accl_;
 
-  LibXR::GPIO* cs_ = nullptr;
-  LibXR::SPI* spi_ = nullptr;
-
-  LibXR::Semaphore sem_spi_;
-  LibXR::SPI::OperationRW op_spi_;
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
+  uint8_t whoami_ = 0U;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
+  uint8_t tx_buf_[BURST_SIZE + 1U] = {};
+  uint8_t rx_buf_[BURST_SIZE + 1U] = {};
 
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<BiasVector> gyro_bias_key_;
